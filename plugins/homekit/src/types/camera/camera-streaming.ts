@@ -2,15 +2,14 @@ import { RtpPacket } from '@koush/werift-src/packages/rtp/src/index';
 import type { RtcpRrPacket } from '@koush/werift-src/packages/rtp/src/rtcp/rr';
 import { RtcpPacketConverter } from '@koush/werift-src/packages/rtp/src/rtcp/rtcp';
 import { ProtectionProfileAes128CmHmacSha1_80 } from '@koush/werift-src/packages/rtp/src/srtp/const';
-import { SrtcpSession } from '@koush/werift-src/packages/rtp/src/srtp/srtcp';
 import { SrtpSession } from '@koush/werift-src/packages/rtp/src/srtp/srtp';
+import { Deferred } from '@scrypted/common/src/deferred';
 import { bindUdp, closeQuiet, listenZeroSingleClient } from '@scrypted/common/src/listen-cluster';
 import { timeoutPromise } from '@scrypted/common/src/promise-utils';
 import { RtspServer } from '@scrypted/common/src/rtsp-server';
 import { addTrackControls, parseSdp } from '@scrypted/common/src/sdp-utils';
 import sdk, { Camera, FFmpegInput, Intercom, MediaStreamFeedback, RequestMediaStreamOptions, ScryptedDevice, ScryptedInterface, ScryptedMimeTypes, VideoCamera, VideoCameraConfiguration } from '@scrypted/sdk';
 import dgram, { SocketType } from 'dgram';
-import { once } from 'events';
 import os from 'os';
 import { getScryptedServerAddress, getScryptedServerAddresses } from '../../address-override';
 import { AudioStreamingCodecType, CameraController, CameraStreamingDelegate, PrepareStreamCallback, PrepareStreamRequest, PrepareStreamResponse, StartStreamRequest, StreamRequestCallback, StreamRequestTypes, StreamingRequest } from '../../hap';
@@ -19,22 +18,55 @@ import { createSnapshotHandler } from '../camera/camera-snapshot';
 import { getDebugMode } from './camera-debug-mode-storage';
 import { createReturnAudioSdp } from './camera-return-audio';
 import { startCameraStreamFfmpeg } from './camera-streaming-ffmpeg';
-import { CameraStreamingSession } from './camera-streaming-session';
+import { CameraStreamingSession, listenForVideoRtcp } from './camera-streaming-session';
 import { getStreamingConfiguration } from './camera-utils';
 
 const { mediaManager } = sdk;
 
-async function getPort(socketType: SocketType, address: string): Promise<{ socket: dgram.Socket, port: number }> {
-    const socket = dgram.createSocket(socketType);
-    const { port } = await bindUdp(socket, 0, address);
-    return { socket, port };
+async function getSourceAddress(request: PrepareStreamRequest, socketType: SocketType, console: Console) {
+    const scryptedServerAddresses = await getScryptedServerAddresses();
+    // plugin scope or device scope?
+    if (!scryptedServerAddresses?.length) {
+        console.warn('===========================================================================');
+        console.warn('Scrypted Server Addresses are not set in Scrypted settings.');
+        console.warn('If there are issues streaming, set this address to your wired IP address manually.');
+        console.warn('More information can be found in the HomeKit Plugin README.');
+        console.warn('===========================================================================');
+
+        sdk.log.a('Scrypted Server Addresses are not set in Scrypted settings. More information can be found in the HomeKit Plugin README.');
+    }
+
+    let { sourceAddress } = request;
+    if (socketType === 'udp4' && sourceAddress.startsWith('::ffff:'))
+        sourceAddress = sourceAddress.replace('::ffff:', '');
+
+    const found = scryptedServerAddresses?.find(address => address.includes(sourceAddress));
+    if (!found && scryptedServerAddresses?.length) {
+        console.warn('Connection source address was not found in the list of configured Scrypted Server Addresses. Overriding.', {
+            sourceAddress,
+            scryptedServerAddresses
+        });
+
+        const tryAddress = await getScryptedServerAddress(socketType);
+        const infos = Object.values(os.networkInterfaces()).flat().map(i => i?.address);
+        if (!infos.find(address => address === tryAddress)) {
+            const error = 'The provided Scrypted Server Address was not found in the list of network addresses and may be invalid and will not be used (DHCP assignment change?): ' + tryAddress;
+            console.error(error);
+            sdk.log.a(error);
+        }
+        else {
+            sourceAddress = tryAddress;
+        }
+    }
+    return sourceAddress;
 }
 
 export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCamera & VideoCameraConfiguration & Camera & Intercom,
     console: Console,
     storage: Storage,
     homekitPlugin: HomeKitPlugin) {
-    const sessions = new Map<string, CameraStreamingSession>();
+    // STOP can arrive while PREPARE is still waiting for addresses or UDP ports.
+    const sessions = new Map<string, { kill(): void; stream?: CameraStreamingSession }>();
     const twoWayAudio = device.interfaces?.includes(ScryptedInterface.Intercom);
 
     const delegate: CameraStreamingDelegate = {
@@ -43,67 +75,54 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
             // console.log('prepareStream', Object.assign({}, request, { connection: request.connection.remoteAddress }));
 
             const { sessionID } = request;
-            let killResolve: any;
+            sessions.get(sessionID)?.kill();
             const streamingSessionStartTime = Date.now();
-            const killPromise = new Promise<void>(resolve => {
-                killResolve = () => {
-                    resolve();
-
-                    const session = sessions.get(sessionID);
-                    if (!session)
-                        return;
-                    sessions.delete(sessionID);
-
-                    console.log(`streaming session killed, duration: ${Math.round((Date.now() - streamingSessionStartTime) / 1000)}s`);
-                    session.killed = true;
-                }
-            });
-
-            const socketType = request.addressVersion === 'ipv6' ? 'udp6' : 'udp4';
-            const scryptedServerAddresses = await getScryptedServerAddresses();
-            // plugin scope or device scope?
-            if (!scryptedServerAddresses?.length) {
-                console.warn('===========================================================================');
-                console.warn('Scrypted Server Addresses are not set in Scrypted settings.');
-                console.warn('If there are issues streaming, set this address to your wired IP address manually.');
-                console.warn('More information can be found in the HomeKit Plugin README.');
-                console.warn('===========================================================================');
-
-                sdk.log.a('Scrypted Server Addresses are not set in Scrypted settings. More information can be found in the HomeKit Plugin README.');
-            }
-
-            let { sourceAddress } = request;
-            if (socketType === 'udp4' && sourceAddress.startsWith('::ffff:'))
-                sourceAddress = sourceAddress.replace('::ffff:', '');
-
-            const found = scryptedServerAddresses?.find(address => address.includes(sourceAddress));
-            if (!found && scryptedServerAddresses?.length) {
-                console.warn('Connection source address was not found in the list of configured Scrypted Server Addresses. Overriding.', {
-                    sourceAddress,
-                    scryptedServerAddresses
-                });
-
-                const tryAddress = await getScryptedServerAddress(socketType);
-                const infos = Object.values(os.networkInterfaces()).flat().map(i => i?.address);
-                if (!infos.find(address => address === tryAddress)) {
-                    const error = 'The provided Scrypted Server Address was not found in the list of network addresses and may be invalid and will not be used (DHCP assignment change?): ' + tryAddress;
-                    console.error(error);
-                    sdk.log.a(error);
-                }
-                else {
-                    sourceAddress = tryAddress;
-                }
-            }
-
-            const { socket: videoReturn, port: videoPort } = await getPort(socketType, sourceAddress);
-            const { socket: audioReturn, port: audioPort } = await getPort(socketType, sourceAddress);
-            videoReturn.setSendBufferSize(1024 * 1024);
-            audioReturn.setSendBufferSize(1024 * 1024);
-
-            killPromise.finally(() => {
+            const closed = new Deferred<undefined>();
+            let videoReturn: dgram.Socket, audioReturn: dgram.Socket;
+            const kill = () => {
+                if (closed.finished)
+                    return;
+                closed.resolve(undefined);
+                sessions.delete(sessionID);
                 closeQuiet(videoReturn);
                 closeQuiet(audioReturn);
-            });
+                console.log(`streaming session killed, duration: ${Math.round((Date.now() - streamingSessionStartTime) / 1000)}s`);
+            };
+            sessions.set(sessionID, { kill });
+
+            const socketType = request.addressVersion === 'ipv6' ? 'udp6' : 'udp4';
+            let sourceAddress: string, videoPort: number, audioPort: number;
+            try {
+                sourceAddress = await Promise.race([getSourceAddress(request, socketType, console), closed.promise]);
+                if (closed.finished)
+                    throw new Error('Stream preparation cancelled');
+
+                // Closing a socket during bind can suppress its listening event.
+                videoReturn = dgram.createSocket(socketType);
+                audioReturn = dgram.createSocket(socketType);
+                const ports = await Promise.race([
+                    Promise.all([bindUdp(videoReturn, 0, sourceAddress), bindUdp(audioReturn, 0, sourceAddress)]),
+                    closed.promise,
+                ]);
+                if (!ports || closed.finished)
+                    throw new Error('Stream preparation cancelled');
+                videoPort = ports[0].port;
+                audioPort = ports[1].port;
+                for (const socket of [videoReturn, audioReturn]) {
+                    socket.setSendBufferSize(1024 * 1024);
+                    socket.on('error', error => {
+                        if (closed.finished)
+                            return;
+                        console.error('HomeKit RTP socket failed', error);
+                        kill();
+                    });
+                }
+            }
+            catch (error) {
+                kill();
+                callback(error);
+                return;
+            }
 
             const videossrc = CameraController.generateSynchronisationSource();
             const audiossrc = CameraController.generateSynchronisationSource();
@@ -127,19 +146,19 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                     },
                     profile: ProtectionProfileAes128CmHmacSha1_80,
                 },
-                kill: killResolve,
-                killPromise,
-                killed: false,
+                kill,
+                killPromise: closed.promise,
+                get killed() { return closed.finished; },
                 prepareRequest: request,
                 startRequest: null,
                 videossrc,
                 audiossrc,
                 videoReturn,
                 audioReturn,
-                videoReturnRtcpReady: undefined,
             };
 
-            sessions.set(request.sessionID, session);
+            session.firstVideoRtcp = listenForVideoRtcp(session);
+            sessions.set(sessionID, { kill, stream: session });
 
             const response: PrepareStreamResponse = {
                 video: {
@@ -176,7 +195,7 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                 return;
             }
 
-            const session = sessions.get(request.sessionID);
+            const session = sessions.get(request.sessionID)?.stream;
 
             if (!session) {
                 callback(new Error('unknown session'));
@@ -218,7 +237,9 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                 destination,
                 isLowBandwidth,
                 isWatch,
-            } = await getStreamingConfiguration(device, forceSlowConnection, storage, request)
+            } = await getStreamingConfiguration(device, forceSlowConnection, storage, request);
+            if (session.killed)
+                return;
 
             const hasHomeHub = !!homekitPlugin.storageSettings.values.lastKnownHomeHub;
             const waitRtcp = forceSlowConnection || isLowBandwidth || !hasHomeHub;
@@ -230,21 +251,17 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                 });
             }
 
-            const videoReturnRtcpReady = waitRtcp
-                ? timeoutPromise(1000, once(session.videoReturn, 'message')).catch(() => {
+            session.videoReturnRtcpReady = waitRtcp
+                ? timeoutPromise(1000, session.firstVideoRtcp).catch(() => {
                     console.warn('Video RTCP Packet timed out. There may be a network (routing/firewall) issue preventing the Apple device sending UDP packets back to Scrypted.');
                 })
                 : undefined;
-            session.videoReturnRtcpReady = videoReturnRtcpReady;
 
             console.log({
                 isLowBandwidth,
                 isWatch,
                 destination,
             });
-
-            session.startRequest = request as StartStreamRequest;
-            const vrtcp = new SrtcpSession(session.vconfig);
 
             let idleTimeout: NodeJS.Timeout;
             // watch for data to verify other side is alive.
@@ -270,7 +287,7 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
             // as it is slow to start.
             let lastPacketLoss = 0;
             const logPacketLoss = (rr: RtcpRrPacket) => {
-                if (rr.reports[0]?.packetsLost && rr.reports[0].packetsLost !== lastPacketLoss) {
+                if (rr?.reports[0]?.packetsLost && rr.reports[0].packetsLost !== lastPacketLoss) {
                     console.log('packet loss', rr.reports[0].packetsLost);
                     lastPacketLoss = rr.reports[0].packetsLost;
                 }
@@ -309,6 +326,8 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                     return;
                 }
                 const videoInput = await mediaManager.convertMediaObjectToJSON<FFmpegInput>(mediaObject, ScryptedMimeTypes.FFmpegInput);
+                if (session.killed)
+                    return;
                 let mediaStreamFeedback: MediaStreamFeedback;
                 try {
                     // homekit mtu is unusable. webrtc uses 1200 due to weird cell networks, vpns, etc.
@@ -323,6 +342,8 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                 catch (e) {
                 }
 
+                if (session.killed)
+                    return;
                 session.mediaStreamOptions = videoInput.mediaStreamOptions;
 
                 session.tryReconfigureBitrate = (reason: string, bitrate: number) => {
@@ -337,9 +358,8 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                     });
                 }
 
-                session.videoReturn.on('message', data => {
+                session.onVideoRtcp = rtcpBuffer => {
                     resetIdleTimeout();
-                    const rtcpBuffer = vrtcp.decrypt(data);
                     if (mediaStreamFeedback) {
                         mediaStreamFeedback.onRtcp(rtcpBuffer);
                         return;
@@ -348,7 +368,7 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
                     const rtcp = RtcpPacketConverter.deSerialize(rtcpBuffer);
                     const rr = rtcp.find(packet => packet.type === 201) as RtcpRrPacket;
                     logPacketLoss(rr);
-                });
+                };
 
                 await startCameraStreamFfmpeg(device,
                     console,
@@ -364,7 +384,7 @@ export function createCameraStreamingDelegate(device: ScryptedDevice & VideoCame
             }
 
             // audio talkback
-            if (twoWayAudio) {
+            if (twoWayAudio && !session.killed) {
                 let rtspServer: RtspServer;
                 let track: string;
                 let twoWayAudioState: 'stopped' | 'starting' | 'started' = 'stopped';
