@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { createRequire } = require('node:module');
 const { resolve } = require('node:path');
@@ -29,6 +30,7 @@ const { getChannelIntercomStreamUrl } = loadSource('nvr/intercom.ts');
 const rtsp = loadSource('../../rtsp/src/rtsp.ts', {
     '@scrypted/common/src/promise-utils': {},
     '@scrypted/sdk': {},
+    './redact-url': loadSource('../../rtsp/src/redact-url.ts', { url: require('node:url') }),
     url: require('node:url'),
     '../../ffmpeg-camera/src/common': { CameraBase: class {}, CameraProviderBase: class {} },
 });
@@ -129,7 +131,7 @@ function intercomFixture({ backchannel = true, udpFails = false } = {}) {
     class RtspClient {
         constructor(url) {
             connections.push(url);
-            this.client = { on() {} };
+            this.client = new EventEmitter();
         }
         async options() {}
         async describe() { return { body: Buffer.from('fixture SDP') }; }
@@ -140,7 +142,10 @@ function intercomFixture({ backchannel = true, udpFails = false } = {}) {
             return { headers: { transport: 'fixture transport', session: 'session;timeout=60' } };
         }
         async play() {}
-        safeTeardown() { teardowns++; }
+        safeTeardown() {
+            teardowns++;
+            this.client.emit('close');
+        }
         send(data, channel) { sends.push({ data, channel }); }
     }
     const { OnvifIntercom } = loadSource('onvif-intercom.ts', {
@@ -150,6 +155,7 @@ function intercomFixture({ backchannel = true, udpFails = false } = {}) {
                     port: 10000,
                     server: {
                         on() {},
+                        close() {},
                         send(data, port, ip) { sends.push({ data, port, ip }); },
                     },
                 };
