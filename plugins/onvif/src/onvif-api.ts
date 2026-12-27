@@ -1,4 +1,5 @@
 import { AuthFetchCredentialState, authHttpFetch, HttpFetchOptions } from '@scrypted/common/src/http-auth-fetch';
+import { createPromiseDebouncer } from '@scrypted/common/src/promise-utils';
 import { VideoStreamConfiguration } from '@scrypted/sdk';
 import { EventEmitter } from 'events';
 import { Readable } from 'stream';
@@ -51,14 +52,19 @@ async function promisify<T>(block: (callback: (err: Error, value: T) => void) =>
 }
 
 export class OnvifCameraAPI {
-    snapshotUrls = new Map<string, string>();
-    rtspUrls = new Map<string, string>();
-    profiles: Promise<any>;
+    private snapshotUrls = new Map<string, Promise<string | undefined>>();
+    private rtspUrls = new Map<string, Promise<string>>();
+    private deviceInfo = createPromiseDebouncer<any>();
+    private profiles?: Promise<any[]>;
     binaryStateEvent: string;
     credential: AuthFetchCredentialState;
     detections: Map<string, string>;
 
     constructor(public cam: any, username: string, password: string, public console: Console, binaryStateEvent: string) {
+        // Cam.connect already calls GetProfiles for media devices. Seed only once
+        // so that clearing profiles after a configuration change still forces a read.
+        if (Array.isArray(cam.profiles) && cam.profiles.length)
+            this.profiles = Promise.resolve(cam.profiles);
         this.binaryStateEvent = binaryStateEvent
         this.credential = {
             username,
@@ -244,10 +250,27 @@ export class OnvifCameraAPI {
         return promisify(cb => this.cam.setAudioEncoderConfiguration(configuration, cb));
     }
 
-    async getProfiles() {
+    invalidateProfiles() {
+        this.profiles = undefined;
+        this.rtspUrls.clear();
+        this.snapshotUrls.clear();
+    }
+
+    async fetchProfiles() {
+        const profiles = await promisify<any[]>(cb => this.cam.getProfiles(cb));
+        if (!profiles?.length)
+            throw new Error('onvif camera had no profiles.');
+        return profiles;
+    }
+
+    getProfiles() {
         if (!this.profiles) {
-            this.profiles = promisify(cb => this.cam.getProfiles(cb));
-            this.profiles.catch(() => this.profiles = undefined);
+            const pending = this.fetchProfiles();
+            this.profiles = pending;
+            pending.catch(() => {
+                if (this.profiles === pending)
+                    this.profiles = undefined;
+            });
         }
         return this.profiles;
     }
@@ -335,36 +358,42 @@ export class OnvifCameraAPI {
         })
     }
 
+    private getProfileUri<T>(cache: Map<string, Promise<T>>, token: string, lookup: () => Promise<T>) {
+        const cached = cache.get(token);
+        if (cached)
+            return cached;
+        const pending = lookup();
+        cache.set(token, pending);
+        pending.catch(() => {
+            if (cache.get(token) === pending)
+                cache.delete(token);
+        });
+        return pending;
+    }
+
     async getStreamUrl(profileToken?: string): Promise<string> {
         if (!profileToken)
             profileToken = await this.getMainProfileToken();
-        if (!this.rtspUrls.has(profileToken)) {
-            const result = await promisify(cb => this.cam.getStreamUri({ protocol: 'RTSP', profileToken }, cb)) as any;
-            const url = result.uri;
-            this.rtspUrls.set(profileToken, url);
-        }
-        return this.rtspUrls.get(profileToken);
+        return this.getProfileUri(this.rtspUrls, profileToken, async () => {
+            const result = await promisify<{ uri: string }>(cb => this.cam.getStreamUri({ protocol: 'RTSP', profileToken }, cb));
+            return result.uri;
+        });
     }
 
     async jpegSnapshot(profileToken?: string, timeout = 10000): Promise<Buffer | undefined> {
         if (!profileToken)
             profileToken = await this.getMainProfileToken();
-        if (!this.snapshotUrls.has(profileToken)) {
+        const snapshotUri = await this.getProfileUri(this.snapshotUrls, profileToken, async () => {
             try {
-                const result = await promisify(cb => this.cam.getSnapshotUri({ profileToken }, cb)) as any;
-                const url = result.uri;
-                this.snapshotUrls.set(profileToken, url);
+                const result = await promisify<{ uri: string }>(cb => this.cam.getSnapshotUri({ profileToken }, cb));
+                return result.uri;
             }
             catch (e) {
-                if (e.message && e.message.indexOf('ActionNotSupported') !== -1) {
-                    this.snapshotUrls.set(profileToken, undefined);
-                }
-                else {
-                    throw e;
-                }
+                if (e.message?.includes('ActionNotSupported'))
+                    return undefined;
+                throw e;
             }
-        }
-        const snapshotUri = this.snapshotUrls.get(profileToken);
+        });
         if (!snapshotUri)
             return;
 
@@ -377,9 +406,7 @@ export class OnvifCameraAPI {
     }
 
     getDeviceInformation(): Promise<any> {
-        return promisify(cb => {
-            this.cam.getDeviceInformation(cb);
-        })
+        return this.deviceInfo(() => promisify(cb => this.cam.getDeviceInformation(cb)));
     }
 
     async getOSDs(): Promise<any> {

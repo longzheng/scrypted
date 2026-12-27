@@ -15,7 +15,7 @@ const { mediaManager, systemManager, deviceManager } = sdk;
 
 class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, VideoCameraConfiguration, Reboot, VideoTextOverlays {
     eventStream: Stream;
-    client: OnvifCameraAPI;
+    private client?: Promise<OnvifCameraAPI>;
     rtspMediaStreamOptions: Promise<UrlMediaStreamOptions[]>;
     intercom = new OnvifIntercom(this);
 
@@ -31,19 +31,38 @@ class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, V
         await client.reboot();
     }
 
-    async setVideoStreamOptions(options: MediaStreamOptions) {
+    private invalidateStreamOptions() {
         this.rtspMediaStreamOptions = undefined;
-        const client = await this.getClient();
-        const ret = await configureCodecs(this.console, client, options);
-        return ret;
+        this.constructedVideoStreamOptions = undefined;
+    }
+
+    private async configureStreams<T>(configure: (client: OnvifCameraAPI) => Promise<T>) {
+        const pending = this.getClient();
+        const client = await pending;
+        try {
+            return await configure(client);
+        }
+        finally {
+            // A viewer may have read the old stream while the encoder was updating.
+            if (this.client === pending) {
+                client.invalidateProfiles();
+                this.invalidateStreamOptions();
+            }
+        }
+    }
+
+    setVideoStreamOptions(options: MediaStreamOptions) {
+        return this.configureStreams(client => configureCodecs(this.console, client, options));
     }
 
     async updateDeviceInfo() {
         const ip = this.storage.getItem('ip');
         if (!ip)
             return;
-        const client = await this.getClient();
-        const onvifInfo = await client.getDeviceInformation().catch(() => { });
+        const client = this.getClient();
+        const onvifInfo = await client.then(c => c.getDeviceInformation()).catch(() => undefined);
+        if (this.client !== client)
+            return;
 
         const managementUrl = `http://${ip}`;
         let info = {
@@ -162,24 +181,19 @@ class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, V
         if (this.rtspMediaStreamOptions)
             return this.rtspMediaStreamOptions;
 
-        this.rtspMediaStreamOptions = new Promise(async (resolve) => {
-            try {
-                const client = await this.getClient();
-                const ret = await getCodecs(this.console, client);
-
-                if (!ret.length)
-                    throw new Error('onvif camera had no profiles.');
-
-                resolve(ret);
-            }
-            catch (e) {
+        const pending = this.getClient().then(async client => {
+            const ret = await getCodecs(this.console, client);
+            if (!ret.length)
+                throw new Error('onvif camera had no profiles.');
+            return ret;
+        }).catch(e => {
+            if (this.rtspMediaStreamOptions === pending)
                 this.rtspMediaStreamOptions = undefined;
-                this.console.error('error retrieving onvif profiles', e);
-                resolve(undefined);
-            }
+            this.console.error('error retrieving onvif profiles', e);
+            return undefined;
         });
-
-        return this.rtspMediaStreamOptions;
+        this.rtspMediaStreamOptions = pending;
+        return pending;
     }
 
 
@@ -202,9 +216,15 @@ class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, V
         return connectCameraAPI(this.getHttpAddress(), this.getUsername(), this.getPassword(), this.console, this.storage.getItem('onvifDoorbellEvent'));
     }
 
-    async getClient() {
-        if (!this.client)
-            this.client = await this.createClient();
+    getClient() {
+        if (!this.client) {
+            const pending = this.createClient();
+            this.client = pending;
+            pending.catch(() => {
+                if (this.client === pending)
+                    this.client = undefined;
+            });
+        }
         return this.client;
     }
 
@@ -297,7 +317,7 @@ class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, V
 
     async putSetting(key: string, value: any) {
         if (key === automaticallyConfigureSettings.key) {
-            autoconfigureSettings(this.console, await this.getClient())
+            this.configureStreams(client => autoconfigureSettings(this.console, client))
                 .then(() => {
                     this.log.a('Successfully configured settings.');
                 })
@@ -309,15 +329,15 @@ class OnvifCamera extends RtspSmartCamera implements ObjectDetector, Intercom, V
         }
 
         this.client = undefined;
-        this.rtspMediaStreamOptions = undefined;
-
-        this.updateDeviceInfo();
+        this.invalidateStreamOptions();
 
         if (key !== 'onvifDoorbell' && key !== 'onvifTwoWay')
-            return super.putSetting(key, value);
-
-        this.storage.setItem(key, value);
-        this.updateDevice();
+            await super.putSetting(key, value);
+        else {
+            this.storage.setItem(key, value);
+            this.updateDevice();
+        }
+        this.updateDeviceInfo();
     }
 
     async startIntercom(media: MediaObject) {
