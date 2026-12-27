@@ -364,11 +364,13 @@ export abstract class RtspSmartCamera extends RtspCamera {
         if (this.constructedVideoStreamOptions)
             return this.constructedVideoStreamOptions;
 
-        this.constructedVideoStreamOptions = timeoutPromise(5000, this.getConstructedVideoStreamOptions()).finally(() => {
-            this.constructedVideoStreamOptions = undefined;
+        const pending = timeoutPromise(5000, this.getConstructedVideoStreamOptions()).finally(() => {
+            if (this.constructedVideoStreamOptions === pending)
+                this.constructedVideoStreamOptions = undefined;
         });
 
-        return this.constructedVideoStreamOptions;
+        this.constructedVideoStreamOptions = pending;
+        return pending;
     }
 
     async putSettingBase(key: string, value: SettingValue): Promise<void> {

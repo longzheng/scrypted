@@ -71,8 +71,8 @@ export async function configureCodecs(console: Console, client: OnvifCameraAPI, 
     if (!await client.canConfigureEncoding())
         console.warn('This camera may not support encoding configuration. Proceeding anyways.');
 
-    client.profiles = undefined;
-    const profiles: any[] = await client.getProfiles();
+    // Encoder settings are edited in place. Keep them separate from profiles used by readers.
+    const profiles = await client.fetchProfiles();
     const profile = profiles.find(profile => profile.$.token === options.id);
 
     const vc = profile.videoEncoderConfiguration;
@@ -157,7 +157,6 @@ export async function configureCodecs(console: Console, client: OnvifCameraAPI, 
     }
 
     const configuredVideo = await client.getVideoEncoderConfigurationOptions(profile.$.token, vc.$.token);
-    client.profiles = undefined;
     const ret: MediaStreamConfiguration = {
         id: options.id,
         video: {
